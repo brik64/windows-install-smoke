@@ -49,9 +49,11 @@ jobs:
           const tag = '/v0.1.6/';
           const files = new Set([tag + 'SHA256SUMS.txt', tag + 'brik64-cli-v0.1.6-windows-x64.zip']);
           http.createServer((req, res) => {
-            if (req.url === '/ready') return res.end('ready');
+            if (req.url === '/ready') { res.setHeader('content-type', 'text/plain; charset=utf-8'); return res.end('ready'); }
             if (!files.has(req.url)) { res.writeHead(404); return res.end(); }
-            fs.createReadStream(path.join(process.argv[2], req.url.slice(1))).pipe(res);
+            const file = path.join(process.argv[2], req.url.slice(1));
+            res.setHeader('content-type', req.url.endsWith('.zip') ? 'application/zip' : 'text/plain; charset=utf-8');
+            fs.createReadStream(file).on('error', () => { res.statusCode = 500; res.end(); }).pipe(res);
           }).listen(18462, '127.0.0.1');
           '@ | Set-Content "$root/mirror.cjs"
           $server = Start-Process -FilePath $node -WorkingDirectory $root -ArgumentList 'mirror.cjs','mirror' -PassThru
@@ -59,7 +61,9 @@ jobs:
             $ready = $false
             for ($i=0; $i -lt 20; $i++) {
               try { $ready = (Invoke-WebRequest 'http://127.0.0.1:18462/ready' -TimeoutSec 1).Content -eq 'ready'; if ($ready) { break } }
-              catch { Start-Sleep -Milliseconds 250 }
+              catch { if ($i -eq 19) { Write-Warning $_.Exception.Message } }
+              if ($server.HasExited) { throw 'Synthetic mirror exited early' }
+              Start-Sleep -Milliseconds 250
             }
             if (-not $ready) { throw 'Synthetic mirror not ready' }
             $env:BRIK64_BASE_URL = 'http://127.0.0.1:18462'
