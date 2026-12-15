@@ -1,0 +1,84 @@
+name: Windows installer smoke
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Check public installer with a synthetic ZIP
+        shell: pwsh
+        env:
+          INSTALLER_REF: 0e5b4fb3a6586d951c9482655378561dde59af8c
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected Windows x64' }
+          if (Get-Command brik64 -ErrorAction SilentlyContinue) { throw 'Runner has preexisting BRIK64' }
+          $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $nodeVersion = '24.24.0'
+          $nodeName = "node-v$nodeVersion-win-x64.zip"
+          $nodeBase = "https://nodejs.org/dist/v$nodeVersion"
+          Invoke-WebRequest "$nodeBase/$nodeName" -OutFile "$root/$nodeName"
+          $checks = (Invoke-WebRequest "$nodeBase/SHASUMS256.txt").Content
+          $line = ($checks -split '\r?\n') | Where-Object { $_ -match "\s$([regex]::Escape($nodeName))$" }
+          if ((($line -split '\s+')[0]) -ne (Get-FileHash "$root/$nodeName").Hash) { throw 'Node archive hash mismatch' }
+          Expand-Archive "$root/$nodeName" $root
+          $node = "$root/node-v$nodeVersion-win-x64/node.exe"
+          $env:PATH = "$(Split-Path $node);$env:PATH"
+          $installer = "$root/install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/brik64/brik64/$env:INSTALLER_REF/install/install.ps1" -OutFile $installer
+          Write-Host "Public installer SHA256: $((Get-FileHash $installer).Hash)"
+          $tag = 'v0.1.6'
+          $name = "brik64-cli-$tag-windows-x64"
+          $serve = "$root/mirror"
+          New-Item -ItemType Directory -Path "$root/$name/bin","$serve/$tag" | Out-Null
+          "console.log('SYNTHETIC WINDOWS FIXTURE')" | Set-Content "$root/$name/bin/brik64.cjs"
+          $archive = "$serve/$tag/$name.zip"
+          Compress-Archive "$root/$name" $archive
+          $sum = "$serve/$tag/SHA256SUMS.txt"
+          "$((Get-FileHash $archive).Hash.ToLowerInvariant())  $name.zip" | Set-Content $sum
+          @'
+          const http = require('node:http');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const tag = '/v0.1.6/';
+          const files = new Set([tag + 'SHA256SUMS.txt', tag + 'brik64-cli-v0.1.6-windows-x64.zip']);
+          http.createServer((req, res) => {
+            if (req.url === '/ready') return res.end('ready');
+            if (!files.has(req.url)) { res.writeHead(404); return res.end(); }
+            fs.createReadStream(path.join(process.argv[2], req.url.slice(1))).pipe(res);
+          }).listen(18462, '127.0.0.1');
+          '@ | Set-Content "$root/mirror.cjs"
+          $server = Start-Process -FilePath $node -WorkingDirectory $root -ArgumentList 'mirror.cjs','mirror' -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 20; $i++) {
+              try { $ready = (Invoke-WebRequest 'http://127.0.0.1:18462/ready' -TimeoutSec 1).Content -eq 'ready'; if ($ready) { break } }
+              catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (-not $ready) { throw 'Synthetic mirror not ready' }
+            $env:BRIK64_BASE_URL = 'http://127.0.0.1:18462'
+            $env:BRIK64_VERSION = '0.1.6'
+            $env:LOCALAPPDATA = "$root/clean"
+            & $installer
+            $prefix = Join-Path $env:LOCALAPPDATA 'brik64'
+            $env:PATH = "$prefix;$env:PATH"
+            $output = cmd.exe /d /c brik64 --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne 'SYNTHETIC WINDOWS FIXTURE') { throw 'Launcher failed' }
+            "$('0' * 64)  $name.zip" | Set-Content $sum
+            $env:LOCALAPPDATA = "$root/bad"
+            $rejected = $false
+            try { & $installer } catch {
+              if ($_.Exception.Message -notmatch 'SHA-256 mismatch') { throw }
+              $rejected = $true
+            }
+            if (-not $rejected -or (Test-Path "$env:LOCALAPPDATA/brik64/brik64.cmd")) { throw 'Bad checksum did not fail closed' }
+            Write-Host 'PASS: public installer, synthetic Windows x64 ZIP and bad-checksum rejection.'
+          } finally {
+            Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          }
